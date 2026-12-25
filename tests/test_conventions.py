@@ -38,9 +38,9 @@ class TestComfyV3Conventions(unittest.TestCase):
         ext = asyncio.run(cls.mod.comfy_entrypoint())
         cls.nodes = asyncio.run(ext.get_node_list())
 
-    def test_no_load_errors_and_all_13_nodes_registered(self):
+    def test_no_load_errors_and_all_15_nodes_registered(self):
         self.assertEqual(self.mod.LOAD_ERRORS, {})
-        self.assertEqual(len(self.nodes), 13)
+        self.assertEqual(len(self.nodes), 15)
 
     def test_v010_published_backward_compatibility(self):
         """Ensure all 9 published v0.1.0 nodes keep exact node IDs, output order,

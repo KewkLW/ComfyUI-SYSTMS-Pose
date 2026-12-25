@@ -567,10 +567,382 @@ def build_raw308_frame(kps: np.ndarray, sc: np.ndarray, canvas_w: int, canvas_h:
     }
 
 
+def build_raw308_multi_frame(
+    kps_list: list[np.ndarray],
+    sc_list: list[np.ndarray],
+    canvas_w: int,
+    canvas_h: int,
+    tongues: list[dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """Build one multi-person raw_308 POSE_KEYPOINT frame dict."""
+    people: list[dict[str, Any]] = []
+    for idx, (kps, sc) in enumerate(zip(kps_list, sc_list)):
+        arr = np.empty((NUM_KEYPOINTS, 3), dtype=np.float32)
+        arr[:, :2] = kps[:NUM_KEYPOINTS]
+        arr[:, 2] = sc[:NUM_KEYPOINTS]
+        p_dict: dict[str, Any] = {"keypoints_2d": arr.tolist()}
+        if tongues is not None and idx < len(tongues) and tongues[idx] is not None:
+            p_dict["systms_tongue"] = dict(tongues[idx])
+        people.append(p_dict)
+    fr: dict[str, Any] = {
+        "canvas_width": int(canvas_w),
+        "canvas_height": int(canvas_h),
+        "people": people,
+    }
+    if tongues is not None and len(tongues) > 0 and tongues[0] is not None:
+        fr["systms_tongue"] = dict(tongues[0])
+    return fr
+
+
 def build_raw308_sequence(kps_seq: np.ndarray, sc_seq: np.ndarray, canvas_w: int, canvas_h: int) -> list[dict[str, Any]]:
     """Build a list of ComfyUI-Sapiens2 raw_308 POSE_KEYPOINT frame dicts from [T, 308, 2] + [T, 308]."""
     T = int(kps_seq.shape[0])
     return [build_raw308_frame(kps_seq[t], sc_seq[t], canvas_w, canvas_h) for t in range(T)]
+
+
+def build_raw308_multi_sequence(
+    kps_per_person: list[np.ndarray],
+    sc_per_person: list[np.ndarray],
+    canvas_w: int,
+    canvas_h: int,
+    tongues_per_person: list[list[dict[str, Any] | None]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build a multi-person raw_308 POSE_KEYPOINT list from P arrays of shape [T, 308, 2] + [T, 308]."""
+    if not kps_per_person:
+        return []
+    T = max(int(k.shape[0]) for k in kps_per_person)
+    out: list[dict[str, Any]] = []
+    for t in range(T):
+        k_list = [k[min(t, k.shape[0] - 1)] for k in kps_per_person]
+        s_list = [s[min(t, s.shape[0] - 1)] for s in sc_per_person]
+        t_list = None
+        if tongues_per_person is not None:
+            t_list = [
+                (tp[min(t, len(tp) - 1)] if tp else None)
+                for tp in tongues_per_person
+            ]
+        out.append(build_raw308_multi_frame(k_list, s_list, canvas_w, canvas_h, tongues=t_list))
+    return out
+
+
+TARGET_PERSON_OPTIONS: tuple[str, ...] = ("all", "0", "1", "2", "3", "4", "5", "6", "7")
+
+
+def _extract_frames_raw(pose_keypoints: Any) -> list[Any]:
+    if pose_keypoints is None:
+        raise ValueError("pose_keypoints is None")
+    if isinstance(pose_keypoints, dict):
+        if "frames" in pose_keypoints:
+            frames_raw = list(pose_keypoints["frames"])
+        elif "people" in pose_keypoints:
+            frames_raw = [pose_keypoints]
+        else:
+            raise ValueError("Unsupported pose dict structure (expected 'people' or 'frames')")
+    elif isinstance(pose_keypoints, (list, tuple)):
+        frames_raw = list(pose_keypoints)
+    else:
+        raise ValueError(f"Unsupported pose_keypoints type: {type(pose_keypoints).__name__}")
+    if not frames_raw:
+        raise ValueError("pose_keypoints contains zero frames")
+    return frames_raw
+
+
+def count_people(pose_keypoints: Any) -> int:
+    """Return the maximum number of people across all frames in pose_keypoints."""
+    if pose_keypoints is None:
+        return 0
+    try:
+        frames_raw = _extract_frames_raw(pose_keypoints)
+    except ValueError:
+        return 0
+    n = 0
+    for fr in frames_raw:
+        if isinstance(fr, dict):
+            ppl = fr.get("people") or []
+            if len(ppl) > n:
+                n = len(ppl)
+    return n
+
+
+def _parse_single_person_dict(
+    person: dict[str, Any],
+    cw: int,
+    ch: int,
+    sx: float,
+    sy: float,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Decode one person dict (raw_308 or OpenPose) into (kps [308,2], sc [308], fmt)."""
+    pts = np.zeros((NUM_KEYPOINTS, 2), dtype=np.float32)
+    sc = np.zeros((NUM_KEYPOINTS,), dtype=np.float32)
+    fmt = "empty"
+
+    raw308 = person.get("keypoints_2d")
+    if raw308 is not None:
+        arr = np.asarray(raw308, dtype=np.float32)
+        if arr.ndim == 1 and arr.size % 3 == 0:
+            arr = arr.reshape(-1, 3)
+        if arr.ndim == 2 and arr.shape[0] >= NUM_KEYPOINTS and arr.shape[1] >= 3:
+            pts = arr[:NUM_KEYPOINTS, :2].copy()
+            sc = arr[:NUM_KEYPOINTS, 2].copy()
+            v = sc > 1e-4
+            if np.any(v) and float(np.max(np.abs(pts[v]))) <= 1.5:
+                pts[:, 0] *= float(cw)
+                pts[:, 1] *= float(ch)
+            else:
+                pts[:, 0] *= sx
+                pts[:, 1] *= sy
+            return pts, sc, "raw_308"
+
+    pk = person.get("pose_keypoints_2d")
+    if pk:
+        arr = np.asarray(pk, dtype=np.float32).reshape(-1, 3)
+        v = arr[:, 2] > 1e-4
+        if np.any(v) and float(np.max(np.abs(arr[v, :2]))) <= 1.5:
+            arr[:, 0] *= float(cw)
+            arr[:, 1] *= float(ch)
+        else:
+            arr[:, 0] *= sx
+            arr[:, 1] *= sy
+        op_map = GOLIATH_TO_BODY25 if arr.shape[0] == 25 else GOLIATH_TO_OP18
+        for op_i, g_i in enumerate(op_map):
+            if g_i >= 0 and op_i < arr.shape[0]:
+                pts[g_i] = arr[op_i, :2]
+                sc[g_i] = arr[op_i, 2]
+        if arr.shape[0] > 0:
+            pts[178] = arr[0, :2]
+            sc[178] = arr[0, 2]
+        if sc[5] > 0.1 and sc[67] < 0.05:
+            pts[67], sc[67] = pts[5], sc[5]
+        if sc[6] > 0.1 and sc[68] < 0.05:
+            pts[68], sc[68] = pts[6], sc[6]
+        fmt = "openpose"
+
+    ftk = person.get("foot_keypoints_2d")
+    if ftk:
+        ft_arr = np.asarray(ftk, dtype=np.float32).reshape(-1, 3)
+        v = ft_arr[:, 2] > 1e-4
+        if np.any(v) and float(np.max(np.abs(ft_arr[v, :2]))) <= 1.5:
+            ft_arr[:, 0] *= float(cw)
+            ft_arr[:, 1] *= float(ch)
+        else:
+            ft_arr[:, 0] *= sx
+            ft_arr[:, 1] *= sy
+        for fi_i in range(min(6, ft_arr.shape[0])):
+            pts[15 + fi_i] = ft_arr[fi_i, :2]
+            sc[15 + fi_i] = ft_arr[fi_i, 2]
+
+    for h_key, start_g, wrist_g in (("hand_right_keypoints_2d", 21, 41), ("hand_left_keypoints_2d", 42, 62)):
+        hk = person.get(h_key)
+        if hk:
+            h_arr = np.asarray(hk, dtype=np.float32).reshape(-1, 3)
+            v = h_arr[:, 2] > 1e-4
+            if np.any(v) and float(np.max(np.abs(h_arr[v, :2]))) <= 1.5:
+                h_arr[:, 0] *= float(cw)
+                h_arr[:, 1] *= float(ch)
+            else:
+                h_arr[:, 0] *= sx
+                h_arr[:, 1] *= sy
+            if h_arr.shape[0] >= 21:
+                if h_arr[0, 2] > sc[wrist_g]:
+                    pts[wrist_g] = h_arr[0, :2]
+                    sc[wrist_g] = h_arr[0, 2]
+                for f_i in range(5):
+                    g_base = start_g + f_i * 4
+                    op_base = 1 + f_i * 4
+                    for j_i, g_off in enumerate((3, 2, 1, 0)):
+                        pts[g_base + g_off] = h_arr[op_base + j_i, :2]
+                        sc[g_base + g_off] = h_arr[op_base + j_i, 2]
+
+    fk = person.get("face_keypoints_2d")
+    if fk:
+        farr = np.asarray(fk, dtype=np.float32).reshape(-1, 3)
+        v = farr[:, 2] > 1e-4
+        if np.any(v) and float(np.max(np.abs(farr[v, :2]))) <= 1.5:
+            farr[:, 0] *= float(cw)
+            farr[:, 1] *= float(ch)
+        else:
+            farr[:, 0] *= sx
+            farr[:, 1] *= sy
+        if farr.shape[0] >= 68:
+            dlib_map = [(36, 121), (39, 120), (42, 96), (45, 97), (27, 70), (30, 178), (33, 179), (48, 188), (54, 189), (51, 190), (57, 191)]
+            for d_i, g_i in dlib_map:
+                pts[g_i] = farr[d_i, :2]
+                sc[g_i] = farr[d_i, 2]
+
+    return pts, sc, fmt
+
+
+def parse_all_people(pose_keypoints: Any) -> tuple[list[np.ndarray], list[np.ndarray], int, int, str]:
+    """Parse ALL people in a POSE_KEYPOINT sequence into P arrays of [T, 308, 2] + [T, 308]."""
+    frames_raw = _extract_frames_raw(pose_keypoints)
+    first_frame = frames_raw[0] if isinstance(frames_raw[0], dict) else {}
+    cw = int(first_frame.get("canvas_width") or 512)
+    ch = int(first_frame.get("canvas_height") or 512)
+    T = len(frames_raw)
+    P = max(1, count_people(frames_raw))
+
+    kps_list = [np.zeros((T, NUM_KEYPOINTS, 2), dtype=np.float32) for _ in range(P)]
+    sc_list = [np.zeros((T, NUM_KEYPOINTS), dtype=np.float32) for _ in range(P)]
+    fmt = "empty"
+
+    for t, fr in enumerate(frames_raw):
+        if not isinstance(fr, dict):
+            continue
+        fw = float(fr.get("canvas_width") or cw)
+        fh = float(fr.get("canvas_height") or ch)
+        sx = cw / fw if fw > 1 else 1.0
+        sy = ch / fh if fh > 1 else 1.0
+        ppl = fr.get("people") or []
+        for p_idx in range(min(P, len(ppl))):
+            person = ppl[p_idx]
+            if not isinstance(person, dict):
+                continue
+            pts, sc, p_fmt = _parse_single_person_dict(person, cw, ch, sx, sy)
+            kps_list[p_idx][t] = pts
+            sc_list[p_idx][t] = sc
+            if p_fmt != "empty":
+                fmt = p_fmt
+
+    return kps_list, sc_list, cw, ch, fmt
+
+
+def extract_single_person_pose(pose_keypoints: Any, person_idx: int) -> list[dict[str, Any]]:
+    """Extract a 1-person POSE_KEYPOINT list for slot `person_idx`, preserving per-person metadata."""
+    frames_raw = _extract_frames_raw(pose_keypoints)
+    out: list[dict[str, Any]] = []
+    for fr in frames_raw:
+        if not isinstance(fr, dict):
+            continue
+        cw = int(fr.get("canvas_width") or 512)
+        ch = int(fr.get("canvas_height") or 512)
+        ppl = fr.get("people") or []
+        if 0 <= person_idx < len(ppl) and isinstance(ppl[person_idx], dict):
+            p_copy = dict(ppl[person_idx])
+        elif ppl and isinstance(ppl[-1], dict):
+            p_copy = dict(ppl[-1])
+        else:
+            p_copy = {"keypoints_2d": np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32).tolist()}
+        new_fr: dict[str, Any] = {
+            "canvas_width": cw,
+            "canvas_height": ch,
+            "people": [p_copy],
+        }
+        if isinstance(p_copy.get("systms_tongue"), dict):
+            new_fr["systms_tongue"] = dict(p_copy["systms_tongue"])
+        elif person_idx == 0 and isinstance(fr.get("systms_tongue"), dict):
+            new_fr["systms_tongue"] = dict(fr["systms_tongue"])
+        for mk in ("systms_body_3d", "systms_bone_curves"):
+            if mk in p_copy:
+                new_fr[mk] = p_copy[mk]
+            elif person_idx == 0 and mk in fr:
+                new_fr[mk] = fr[mk]
+        out.append(new_fr)
+    return out
+
+
+def merge_people_sequences(
+    seqs: list[Any],
+    canvas_w: int | None = None,
+    canvas_h: int | None = None,
+) -> list[dict[str, Any]]:
+    """Merge 1+ POSE_KEYPOINT sequences (single or multi-person) into one multi-person sequence.
+    Shorter or single-frame sequences clamp/hold their last frame to match the longest sequence."""
+    valid_seqs = [_extract_frames_raw(s) for s in seqs if s is not None]
+    if not valid_seqs:
+        raise ValueError("merge_people_sequences requires at least one pose sequence")
+
+    first = valid_seqs[0][0] if isinstance(valid_seqs[0][0], dict) else {}
+    cw = int(canvas_w or first.get("canvas_width") or 512)
+    ch = int(canvas_h or first.get("canvas_height") or 512)
+    T = max(len(s) for s in valid_seqs)
+
+    merged: list[dict[str, Any]] = []
+    for t in range(T):
+        people_t: list[dict[str, Any]] = []
+        first_tongue = None
+        for seq_frames in valid_seqs:
+            fr = seq_frames[min(t, len(seq_frames) - 1)]
+            if not isinstance(fr, dict):
+                continue
+            fw = float(fr.get("canvas_width") or cw)
+            fh = float(fr.get("canvas_height") or ch)
+            sx = cw / fw if fw > 1 else 1.0
+            sy = ch / fh if fh > 1 else 1.0
+            ppl = fr.get("people") or []
+            for p_i, p in enumerate(ppl):
+                if not isinstance(p, dict):
+                    continue
+                p_out = dict(p)
+                if (abs(sx - 1.0) > 1e-4 or abs(sy - 1.0) > 1e-4) and p_out.get("keypoints_2d") is not None:
+                    arr = np.asarray(p_out["keypoints_2d"], dtype=np.float32).copy()
+                    if arr.ndim == 2 and arr.shape[1] >= 2:
+                        arr[:, 0] *= sx
+                        arr[:, 1] *= sy
+                        p_out["keypoints_2d"] = arr.tolist()
+                # Promote frame-level systms_tongue onto person[0] when not already set per-person
+                if "systms_tongue" not in p_out and p_i == 0 and isinstance(fr.get("systms_tongue"), dict):
+                    p_out["systms_tongue"] = dict(fr["systms_tongue"])
+                if first_tongue is None and isinstance(p_out.get("systms_tongue"), dict):
+                    first_tongue = dict(p_out["systms_tongue"])
+                people_t.append(p_out)
+        fr_out: dict[str, Any] = {
+            "canvas_width": cw,
+            "canvas_height": ch,
+            "people": people_t,
+        }
+        if first_tongue is not None:
+            fr_out["systms_tongue"] = first_tongue
+        merged.append(fr_out)
+    return merged
+
+
+def resolve_target_people(n_people: int, target_person: str | int = "all") -> list[int]:
+    """Resolve target_person ('all' / -1 / '0' / '1' / ...) into concrete 0-based person indices."""
+    if n_people <= 0:
+        return []
+    if isinstance(target_person, str):
+        s = target_person.strip().lower()
+        if s in ("all", "*", "-1", ""):
+            return list(range(n_people))
+        try:
+            idx = int(s)
+        except ValueError:
+            return list(range(n_people))
+    else:
+        idx = int(target_person)
+        if idx < 0:
+            return list(range(n_people))
+    if idx >= n_people:
+        return [n_people - 1]
+    return [idx]
+
+
+def apply_to_people(
+    pose_in: Any,
+    target_person: str | int,
+    fn,
+) -> tuple[list[dict[str, Any]], Any]:
+    """Run single-person engine function `fn(single_pose, p_idx) -> (seq, extra)` across one or all
+    people in `pose_in`, keeping non-targeted people intact and merging everyone back in order."""
+    n_people = count_people(pose_in)
+    if n_people <= 1:
+        return fn(pose_in, 0)
+
+    targets = set(resolve_target_people(n_people, target_person))
+    per_person_seqs: list[list[dict[str, Any]]] = []
+    primary_extra = None
+    for p_idx in range(n_people):
+        p_pose = extract_single_person_pose(pose_in, p_idx)
+        if p_idx in targets:
+            out_seq, extra = fn(p_pose, p_idx)
+            per_person_seqs.append(out_seq)
+            if primary_extra is None:
+                primary_extra = extra
+        else:
+            per_person_seqs.append(p_pose)
+
+    merged = merge_people_sequences(per_person_seqs)
+    return merged, primary_extra
 
 
 def ensure_neck_valid(kps: np.ndarray, sc: np.ndarray) -> None:
@@ -684,7 +1056,7 @@ def solve_2bone_ik(
 
 
 def preserve_frame_meta(src_pose: Any, dst_seq: list[dict[str, Any]], keys: tuple[str, ...] = ("systms_tongue", "systms_body_3d", "systms_bone_curves")) -> None:
-    """Carry forward non-breaking optional SYSTMS metadata dicts across chained pose nodes."""
+    """Carry forward non-breaking optional SYSTMS metadata dicts across chained pose nodes (frame & per-person)."""
     src_frames = src_pose["frames"] if (isinstance(src_pose, dict) and "frames" in src_pose) else (
         [src_pose] if isinstance(src_pose, dict) else (list(src_pose) if isinstance(src_pose, (list, tuple)) else [])
     )
@@ -697,3 +1069,11 @@ def preserve_frame_meta(src_pose: Any, dst_seq: list[dict[str, Any]], keys: tupl
         for k in keys:
             if k in src_fr and k not in dst_fr:
                 dst_fr[k] = src_fr[k]
+        src_ppl = src_fr.get("people") or []
+        dst_ppl = dst_fr.get("people") or []
+        for pi in range(min(len(src_ppl), len(dst_ppl))):
+            sp, dp = src_ppl[pi], dst_ppl[pi]
+            if isinstance(sp, dict) and isinstance(dp, dict):
+                for k in keys:
+                    if k in sp and k not in dp:
+                        dp[k] = sp[k]

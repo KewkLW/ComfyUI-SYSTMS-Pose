@@ -17,6 +17,160 @@ CROP_MODES = ("auto_pad_tight", "direct", "pad_40", "zoom_head")
 IMAGENET_MEAN = (123.675, 116.28, 103.53)
 IMAGENET_STD = (58.395, 57.12, 57.375)
 
+_FACE_DETECTOR_CACHE: dict[str, Any] = {}
+
+
+def _find_model_file(*rel_candidates: str) -> str | None:
+    import os
+    roots: list[str] = []
+    try:
+        import folder_paths  # type: ignore
+        roots.append(folder_paths.models_dir)
+        for extra_dir in getattr(folder_paths, "folder_names_and_paths", {}).get("insightface", ([], set()))[0]:
+            roots.append(os.path.dirname(extra_dir))
+    except Exception:
+        pass
+    env_models = os.environ.get("COMFYUI_MODELS_DIR")
+    if env_models:
+        roots.append(env_models)
+    comfy_models = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "models"))
+    if os.path.isdir(comfy_models):
+        roots.append(comfy_models)
+    seen: set[str] = set()
+    for root in roots:
+        if not root or root in seen:
+            continue
+        seen.add(root)
+        for rel in rel_candidates:
+            p = os.path.join(root, rel)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def _detect_face_boxes(
+    img_1hwc: torch.Tensor,
+    max_people: int = 4,
+    min_conf: float = 0.45,
+) -> list[tuple[float, float, float, float]]:
+    """Detect multiple faces sorted left-to-right. Uses InsightFace SCRFD det_10g (CPU, 0 VRAM),
+    falling back to YOLO face_yolov8n if present. Returns [] if unavailable or <=1 face found."""
+    if max_people <= 1:
+        return []
+    rgb = (img_1hwc[0, :, :, :3].detach().cpu().float().clamp(0.0, 1.0).numpy() * 255.0).astype(np.uint8)
+    bgr = rgb[:, :, ::-1].copy()
+    H, W = bgr.shape[:2]
+    boxes: list[tuple[float, float, float, float, float]] = []
+
+    # 1. Preferred: InsightFace SCRFD det_10g.onnx on CPU (fast, zero false positives on knobs/objects)
+    det_path = _find_model_file("insightface/models/buffalo_l/det_10g.onnx", "insightface/models/antelopev2/scrfd_10g_bnkps.onnx")
+    if det_path is not None:
+        try:
+            det = _FACE_DETECTOR_CACHE.get(det_path)
+            if det is None:
+                from insightface.model_zoo import get_model  # type: ignore
+                det = get_model(det_path, providers=["CPUExecutionProvider"])
+                det.prepare(ctx_id=-1, input_size=(640, 640))
+                _FACE_DETECTOR_CACHE[det_path] = det
+            bboxes, _ = det.detect(bgr, max_num=0, metric="default")
+            if bboxes is not None and len(bboxes) > 0:
+                for b in bboxes:
+                    if float(b[4]) >= min_conf:
+                        boxes.append((float(b[0]), float(b[1]), float(b[2]), float(b[3]), float(b[4])))
+        except Exception:
+            boxes = []
+
+    # 2. Fallback: ultralytics face_yolov8n
+    if not boxes:
+        yolo_path = _find_model_file("ultralytics/segm/face_yolov8n.pt", "ultralytics/bbox/face_yolov8n.pt", "yolo/face_yolov8n.pt")
+        if yolo_path is not None:
+            try:
+                ym = _FACE_DETECTOR_CACHE.get(yolo_path)
+                if ym is None:
+                    from ultralytics import YOLO  # type: ignore
+                    ym = YOLO(yolo_path)
+                    _FACE_DETECTOR_CACHE[yolo_path] = ym
+                res = ym.predict(bgr, conf=max(min_conf, 0.50), verbose=False)[0]
+                xyxy = res.boxes.xyxy.cpu().numpy()
+                confs = res.boxes.conf.cpu().numpy()
+                for b, c in zip(xyxy, confs):
+                    boxes.append((float(b[0]), float(b[1]), float(b[2]), float(b[3]), float(c)))
+            except Exception:
+                boxes = []
+
+    if len(boxes) <= 1:
+        return []
+
+    # Filter tiny false positives (< 28px or < 25% of largest face's linear size)
+    sizes = [max(b[2] - b[0], b[3] - b[1]) for b in boxes]
+    max_sz = max(sizes)
+    min_sz = max(28.0, 0.25 * max_sz)
+    kept = [b for b, sz in zip(boxes, sizes) if sz >= min_sz]
+    if len(kept) <= 1:
+        return []
+
+    # Keep top `max_people` by confidence * sqrt(area), then sort left-to-right by center X
+    kept.sort(key=lambda b: b[4] * float(np.sqrt(max(1.0, (b[2] - b[0]) * (b[3] - b[1])))), reverse=True)
+    kept = kept[:max(1, int(max_people))]
+    kept.sort(key=lambda b: 0.5 * (b[0] + b[2]))
+    return [(max(0.0, b[0]), max(0.0, b[1]), min(float(W), b[2]), min(float(H), b[3])) for b in kept]
+
+
+def extract_multi_image(
+    sapiens2_model: Any,
+    img_1hwc: torch.Tensor,
+    max_people: int = 4,
+    crop_mode: str = "auto_pad_tight",
+    pupil_mode: str = "derive_from_iris",
+) -> list[tuple[np.ndarray, np.ndarray, str]]:
+    """Extract 1..max_people Sapiens2 raw_308 poses from a single [1, H, W, C] image.
+    Uses non-overlapping horizontal midpoints between detected faces so Sapiens2 isolates each person cleanly."""
+    boxes = _detect_face_boxes(img_1hwc, max_people=max_people)
+    if len(boxes) <= 1:
+        return [extract_single_image(sapiens2_model, img_1hwc, crop_mode=crop_mode, pupil_mode=pupil_mode)]
+
+    _, H, W, _ = img_1hwc.shape
+    results: list[tuple[np.ndarray, np.ndarray, str]] = []
+    centers_x = [0.5 * (b[0] + b[2]) for b in boxes]
+
+    for i, (fx1, fy1, fx2, fy2) in enumerate(boxes):
+        fw = max(16.0, fx2 - fx1)
+        fh = max(16.0, fy2 - fy1)
+        cx = centers_x[i]
+
+        # Horizontal crop: generous shoulders/upper body while never crossing into an adjacent person's face!
+        left_limit = 0.0
+        right_limit = float(W)
+        if i > 0:
+            # Midpoint between previous face's right edge and current face's left edge (with small safety margin)
+            prev_fx2 = boxes[i - 1][2]
+            left_limit = max(0.0, 0.5 * (prev_fx2 + fx1) - 0.12 * fw) if prev_fx2 < fx1 else 0.5 * (centers_x[i - 1] + cx)
+        if i + 1 < len(boxes):
+            next_fx1 = boxes[i + 1][0]
+            right_limit = min(float(W), 0.5 * (fx2 + next_fx1) + 0.12 * fw) if fx2 < next_fx1 else 0.5 * (cx + centers_x[i + 1])
+
+        rx1 = int(max(left_limit, fx1 - 1.35 * fw))
+        rx2 = int(min(right_limit, fx2 + 1.35 * fw))
+        ry1 = int(max(0.0, fy1 - 0.85 * fh))
+        ry2 = int(min(float(H), fy2 + 2.60 * fh))
+
+        # Guarantee the face itself is fully inside the crop
+        rx1 = max(0, min(rx1, int(fx1 - 0.15 * fw)))
+        rx2 = min(W, max(rx2, int(fx2 + 0.15 * fw)))
+        if rx2 - rx1 < 32 or ry2 - ry1 < 32:
+            continue
+
+        crop = img_1hwc[:, ry1:ry2, rx1:rx2, :].contiguous()
+        kps, sc, tag = extract_single_image(sapiens2_model, crop, crop_mode=crop_mode, pupil_mode=pupil_mode)
+        kps = kps.copy()
+        kps[:, 0] += float(rx1)
+        kps[:, 1] += float(ry1)
+        results.append((kps, sc, f"multi[{i}]:{tag}"))
+
+    if not results:
+        return [extract_single_image(sapiens2_model, img_1hwc, crop_mode=crop_mode, pupil_mode=pupil_mode)]
+    return results
+
 
 def _to_model_input(img_bhwc: torch.Tensor, target_h: int = 1024, target_w: int = 768,
                     device=None, dtype=None):
@@ -263,9 +417,11 @@ def build_face_bank(
     pupil_mode: str = "derive_from_iris",
     score_floor: float = 0.30,
     make_preview: bool = True,
+    max_people: int = 4,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], torch.Tensor | None, dict[str, Any]]:
     """Extract all expression images + optional target image into SYSTMS_POSE_BANK.
-    Also returns single-frame target_pose (POSE_KEYPOINT) and optional contact-sheet preview tensor."""
+    Automatically detects and extracts multiple people (up to max_people, sorted left-to-right)
+    into target_pose when multiple faces are present. Returns (bank, target_pose, preview, stats)."""
     if not images_list and target_image is None:
         raise ValueError("connect at least one expression image or a target_image")
 
@@ -274,18 +430,27 @@ def build_face_bank(
     warnings: list[str] = []
 
     target_entry: dict[str, Any] | None = None
+    target_people: list[dict[str, Any]] = []
     if target_image is not None:
         Wg.check_interrupt()
         t_img = target_image[:1]
         H, W = int(t_img.shape[1]), int(t_img.shape[2])
-        kps, sc, tag = extract_single_image(sapiens2_model, t_img, crop_mode=crop_mode, pupil_mode=pupil_mode)
-        target_entry = make_pose_entry(kps, sc, W, H, label="target", crop_tag=tag)
-        if target_entry["face_mean_score"] < float(score_floor):
-            warnings.append(f"target low face conf ({target_entry['face_mean_score']:.2f})")
-        if make_preview:
-            rgb = (t_img[0, :, :, :3].detach().cpu().float().clamp(0, 1).numpy() * 255.0).astype(np.uint8)
-            thumbs.append(("TARGET", rgb, kps, sc, target_entry["face_mean_score"]))
+        extracted = extract_multi_image(
+            sapiens2_model, t_img, max_people=max(1, int(max_people)),
+            crop_mode=crop_mode, pupil_mode=pupil_mode,
+        )
+        rgb = (t_img[0, :, :, :3].detach().cpu().float().clamp(0, 1).numpy() * 255.0).astype(np.uint8) if make_preview else None
+        for p_i, (kps, sc, tag) in enumerate(extracted):
+            lbl = "target" if len(extracted) == 1 else f"target[{p_i}]"
+            ent = make_pose_entry(kps, sc, W, H, label=lbl, crop_tag=tag)
+            target_people.append(ent)
+            if ent["face_mean_score"] < float(score_floor):
+                warnings.append(f"{lbl} low face conf ({ent['face_mean_score']:.2f})")
+            if make_preview and rgb is not None:
+                thumbs.append((lbl.upper(), rgb, kps, sc, ent["face_mean_score"]))
+        target_entry = target_people[0]
 
+    first_expr_people: list[dict[str, Any]] = []
     for slot_name, tensor in images_list:
         if tensor is None:
             continue
@@ -295,23 +460,44 @@ def build_face_bank(
             single = tensor[b:b + 1]
             H, W = int(single.shape[1]), int(single.shape[2])
             lbl = slot_name if B == 1 else f"{slot_name}[{b}]"
-            kps, sc, tag = extract_single_image(sapiens2_model, single, crop_mode=crop_mode, pupil_mode=pupil_mode)
-            ent = make_pose_entry(kps, sc, W, H, label=lbl, crop_tag=tag)
-            entries.append(ent)
-            if ent["face_mean_score"] < float(score_floor):
-                warnings.append(f"{lbl} low face conf ({ent['face_mean_score']:.2f})")
-            if make_preview:
-                rgb = (single[0, :, :, :3].detach().cpu().float().clamp(0, 1).numpy() * 255.0).astype(np.uint8)
-                thumbs.append((lbl, rgb, kps, sc, ent["face_mean_score"]))
+            # Expression refs default to primary face unless no target_image was given and this is the first image
+            use_max = max(1, int(max_people)) if (target_image is None and not first_expr_people) else 1
+            extracted = extract_multi_image(
+                sapiens2_model, single, max_people=use_max,
+                crop_mode=crop_mode, pupil_mode=pupil_mode,
+            )
+            rgb = (single[0, :, :, :3].detach().cpu().float().clamp(0, 1).numpy() * 255.0).astype(np.uint8) if make_preview else None
+            for p_i, (kps, sc, tag) in enumerate(extracted):
+                p_lbl = lbl if len(extracted) == 1 else f"{lbl}[{p_i}]"
+                ent = make_pose_entry(kps, sc, W, H, label=p_lbl, crop_tag=tag)
+                if p_i == 0:
+                    entries.append(ent)
+                if target_image is None and not first_expr_people:
+                    first_expr_people.append(ent)
+                elif target_image is None and len(extracted) > 1 and len(first_expr_people) == p_i:
+                    first_expr_people.append(ent)
+                if ent["face_mean_score"] < float(score_floor):
+                    warnings.append(f"{p_lbl} low face conf ({ent['face_mean_score']:.2f})")
+                if make_preview and rgb is not None:
+                    thumbs.append((p_lbl, rgb, kps, sc, ent["face_mean_score"]))
 
     # Guard against all-None expression slots when no target_image was provided
     if target_entry is None and not entries:
         raise ValueError("connect at least one expression image or a target_image")
 
-    # Determine target_pose output: target_image if given, else first expression pose
-    anchor = target_entry if target_entry is not None else entries[0]
-    ak, asc = entry_arrays(anchor)
-    target_pose = [G.build_raw308_frame(ak, asc, anchor["width"], anchor["height"])]
+    # Determine target_pose output: all extracted target people (or first expression image's people)
+    anchor_people = target_people if target_people else (first_expr_people if first_expr_people else [entries[0]])
+    anchor = anchor_people[0]
+    if len(anchor_people) == 1:
+        ak, asc = entry_arrays(anchor)
+        target_pose = [G.build_raw308_frame(ak, asc, anchor["width"], anchor["height"])]
+    else:
+        k_list, s_list = [], []
+        for ent in anchor_people:
+            ek, esc = entry_arrays(ent)
+            k_list.append(ek)
+            s_list.append(esc)
+        target_pose = [G.build_raw308_multi_frame(k_list, s_list, anchor["width"], anchor["height"])]
 
     bank: dict[str, Any] = {
         "type": Wg.POSE_BANK,
@@ -320,15 +506,18 @@ def build_face_bank(
         "pupil_mode": pupil_mode,
         "score_floor": float(score_floor),
         "target": target_entry,
+        "target_people": target_people,
         "poses": entries,
     }
     preview = Pl.plot_bank_contact_sheet(thumbs) if (make_preview and thumbs) else None
+    all_ents = target_people + entries
     stats = {
         "n_poses": len(entries),
+        "n_people": len(anchor_people),
         "has_target": target_entry is not None,
         "canvas": f"{anchor['width']}x{anchor['height']}",
-        "mean_conf": float(np.mean([e["face_mean_score"] for e in entries])) if entries else anchor["face_mean_score"],
-        "padded": sum(1 for e in ([target_entry] if target_entry else []) + entries if "pad" in e["crop_applied"]),
+        "mean_conf": float(np.mean([e["face_mean_score"] for e in entries])) if entries else float(np.mean([e["face_mean_score"] for e in anchor_people])),
+        "padded": sum(1 for e in all_ents if "pad" in e["crop_applied"]),
         "warnings": warnings,
     }
     return bank, target_pose, preview, stats

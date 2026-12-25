@@ -120,6 +120,15 @@ class SystmsPoseFaceBank(io.ComfyNode):
                     advanced=True,
                     tooltip="Logs a warning in info if any image's average facial landmark confidence falls below this threshold.",
                 ),
+                io.Int.Input(
+                    "max_people",
+                    default=4,
+                    min=1,
+                    max=16,
+                    step=1,
+                    advanced=True,
+                    tooltip="Maximum number of faces to detect and extract per target image (sorted left-to-right; set 1 for legacy single-person mode).",
+                ),
             ],
             outputs=[
                 io.Custom(Wg.POSE_BANK).Output(
@@ -145,6 +154,7 @@ class SystmsPoseFaceBank(io.ComfyNode):
         crop_mode: str = "auto_pad_tight",
         pupil_mode: str = "derive_from_iris",
         score_floor: float = 0.30,
+        max_people: int = 4,
         expression_images: dict[str, Any] | None = None,
         target_image=None,
     ) -> io.NodeOutput:
@@ -157,11 +167,13 @@ class SystmsPoseFaceBank(io.ComfyNode):
             pupil_mode=pupil_mode,
             score_floor=float(score_floor),
             make_preview=True,
+            max_people=int(max_people),
         )
         info = Wg.info_string(
             "face_bank",
             [
                 ("poses", st["n_poses"]),
+                ("people", st.get("n_people", 1)),
                 ("target", "yes" if st["has_target"] else "none"),
                 ("canvas", st["canvas"]),
                 ("mean_conf", round(st["mean_conf"], 3)),
@@ -276,6 +288,14 @@ class SystmsPoseFaceMorph(io.ComfyNode):
                     default=[(0.0, 0.0), (1.0, 1.0)],
                     tooltip="Optional custom easing spline. Leave straight to use the ease preset; drag points to shape transitions directly.",
                 ),
+                io.Combo.Input(
+                    "target_person",
+                    options=list(G.TARGET_PERSON_OPTIONS),
+                    default="all",
+                    optional=True,
+                    advanced=True,
+                    tooltip="Multi-person target: 'all' morphs every person in target_image; '0'/'1'/... morphs only that person (left-to-right) and holds the others.",
+                ),
             ],
             outputs=[
                 io.Custom(Wg.POSE_KEYPOINT).Output(
@@ -320,32 +340,75 @@ class SystmsPoseFaceMorph(io.ComfyNode):
         start_frame: int = 0,
         phase_curve=None,
         custom_ease_curve=None,
+        target_person: str = "all",
     ) -> io.NodeOutput:
-        seq, phase_out, st = EMorph.run_face_keypose_morph(
-            pose_bank=pose_bank,
-            total_frames=total_frames,
-            include_target_as_first=include_target_as_first,
-            loop_mode=loop_mode,
-            ease=ease,
-            hold_ratio=hold_ratio,
-            overshoot=overshoot,
-            speed=speed,
-            feature_lag_frames=feature_lag_frames,
-            adapt_mode=adapt_mode,
-            expression_strength=expression_strength,
-            keep_ref_roll=keep_ref_roll,
-            size_mode=size_mode,
-            width=width,
-            height=height,
-            face_scale=face_scale,
-            offset_x=offset_x,
-            offset_y=offset_y,
-            key_timing=key_timing,
-            phase_curve=phase_curve,
-            phase_mode=phase_mode,
-            custom_ease_curve=custom_ease_curve,
-            start_frame=start_frame,
-        )
+        t_people = pose_bank.get("target_people") if isinstance(pose_bank, dict) else None
+        if t_people and len(t_people) > 1:
+            targets = set(G.resolve_target_people(len(t_people), target_person))
+            per_seqs = []
+            phase_out, st = None, None
+            for p_i, ent in enumerate(t_people):
+                if p_i in targets:
+                    sub_bank = dict(pose_bank)
+                    sub_bank["target"] = ent
+                    p_seq, p_phase, p_st = EMorph.run_face_keypose_morph(
+                        pose_bank=sub_bank,
+                        total_frames=total_frames,
+                        include_target_as_first=include_target_as_first,
+                        loop_mode=loop_mode,
+                        ease=ease,
+                        hold_ratio=hold_ratio,
+                        overshoot=overshoot,
+                        speed=speed,
+                        feature_lag_frames=feature_lag_frames,
+                        adapt_mode=adapt_mode,
+                        expression_strength=expression_strength,
+                        keep_ref_roll=keep_ref_roll,
+                        size_mode=size_mode,
+                        width=width,
+                        height=height,
+                        face_scale=face_scale,
+                        offset_x=offset_x,
+                        offset_y=offset_y,
+                        key_timing=key_timing,
+                        phase_curve=phase_curve,
+                        phase_mode=phase_mode,
+                        custom_ease_curve=custom_ease_curve,
+                        start_frame=start_frame,
+                    )
+                    per_seqs.append(p_seq)
+                    if st is None:
+                        phase_out, st = p_phase, p_st
+                else:
+                    ek, esc = EEx.entry_arrays(ent)
+                    per_seqs.append([G.build_raw308_frame(ek, esc, ent["width"], ent["height"])])
+            seq = G.merge_people_sequences(per_seqs)
+        else:
+            seq, phase_out, st = EMorph.run_face_keypose_morph(
+                pose_bank=pose_bank,
+                total_frames=total_frames,
+                include_target_as_first=include_target_as_first,
+                loop_mode=loop_mode,
+                ease=ease,
+                hold_ratio=hold_ratio,
+                overshoot=overshoot,
+                speed=speed,
+                feature_lag_frames=feature_lag_frames,
+                adapt_mode=adapt_mode,
+                expression_strength=expression_strength,
+                keep_ref_roll=keep_ref_roll,
+                size_mode=size_mode,
+                width=width,
+                height=height,
+                face_scale=face_scale,
+                offset_x=offset_x,
+                offset_y=offset_y,
+                key_timing=key_timing,
+                phase_curve=phase_curve,
+                phase_mode=phase_mode,
+                custom_ease_curve=custom_ease_curve,
+                start_frame=start_frame,
+            )
         info = Wg.info_string(
             "face_morph",
             [
@@ -451,6 +514,13 @@ class SystmsPoseFaceMixer(io.ComfyNode):
                     tooltip="Smooths incoming weight curves to soften sharp transients.",
                 ),
                 io.Int.Input("start_frame", default=0, min=0, max=1000000, step=1, advanced=True, tooltip="Starting frame offset for chunked renders."),
+                io.Combo.Input(
+                    "target_person",
+                    options=list(G.TARGET_PERSON_OPTIONS),
+                    default="all",
+                    advanced=True,
+                    tooltip="Multi-person target: 'all' mixes every person in target_image; '0'/'1'/... targets only that person (left-to-right).",
+                ),
             ],
             outputs=[
                 io.Custom(Wg.POSE_KEYPOINT).Output(display_name="keypoints", tooltip="Blended Sapiens2 raw_308 pose sequence."),
@@ -472,6 +542,7 @@ class SystmsPoseFaceMixer(io.ComfyNode):
         height: int = 480,
         response_smooth: float = 0.0,
         start_frame: int = 0,
+        target_person: str = "all",
         weights: dict[str, Any] | None = None,
     ) -> io.NodeOutput:
         w_items = _sorted_autogrow_items(weights)
@@ -481,19 +552,49 @@ class SystmsPoseFaceMixer(io.ComfyNode):
             m = re.search(r"(\d+)$", k)
             if m:
                 w_list[int(m.group(1))] = v
-        seq, st = EMix.run_face_expression_mixer(
-            pose_bank=pose_bank,
-            weights_list=w_list,
-            total_frames=total_frames,
-            blend_mode=blend_mode,
-            adapt_mode=adapt_mode,
-            size_mode=size_mode,
-            width=width,
-            height=height,
-            region_routes=region_routes,
-            response_smooth=response_smooth,
-            start_frame=start_frame,
-        )
+        t_people = pose_bank.get("target_people") if isinstance(pose_bank, dict) else None
+        if t_people and len(t_people) > 1:
+            targets = set(G.resolve_target_people(len(t_people), target_person))
+            per_seqs = []
+            st = None
+            for p_i, ent in enumerate(t_people):
+                if p_i in targets:
+                    sub_bank = dict(pose_bank)
+                    sub_bank["target"] = ent
+                    p_seq, p_st = EMix.run_face_expression_mixer(
+                        pose_bank=sub_bank,
+                        weights_list=w_list,
+                        total_frames=total_frames,
+                        blend_mode=blend_mode,
+                        adapt_mode=adapt_mode,
+                        size_mode=size_mode,
+                        width=width,
+                        height=height,
+                        region_routes=region_routes,
+                        response_smooth=response_smooth,
+                        start_frame=start_frame,
+                    )
+                    per_seqs.append(p_seq)
+                    if st is None:
+                        st = p_st
+                else:
+                    ek, esc = EEx.entry_arrays(ent)
+                    per_seqs.append([G.build_raw308_frame(ek, esc, ent["width"], ent["height"])])
+            seq = G.merge_people_sequences(per_seqs)
+        else:
+            seq, st = EMix.run_face_expression_mixer(
+                pose_bank=pose_bank,
+                weights_list=w_list,
+                total_frames=total_frames,
+                blend_mode=blend_mode,
+                adapt_mode=adapt_mode,
+                size_mode=size_mode,
+                width=width,
+                height=height,
+                region_routes=region_routes,
+                response_smooth=response_smooth,
+                start_frame=start_frame,
+            )
         info = Wg.info_string(
             "face_mixer",
             [
@@ -586,6 +687,13 @@ class SystmsPoseFaceRig(io.ComfyNode):
                 ),
                 _anim_float("mix", 1.0, 0.0, 1.0, 0.02, "Blends rig output with base_pose (0 = exact bypass).", advanced=True, slider=True),
                 io.Int.Input("start_frame", default=0, min=0, max=1000000, step=1, advanced=True, tooltip="Starting frame offset for chunked renders."),
+                io.Combo.Input(
+                    "target_person",
+                    options=list(G.TARGET_PERSON_OPTIONS),
+                    default="all",
+                    advanced=True,
+                    tooltip="Multi-person target: 'all' rigs every person in base_pose; '0'/'1'/... rigs only that person (left-to-right) and leaves others untouched.",
+                ),
             ],
             outputs=[
                 io.Custom(Wg.POSE_KEYPOINT).Output(display_name="keypoints", tooltip="Animated Sapiens2 raw_308 pose sequence."),
@@ -621,32 +729,37 @@ class SystmsPoseFaceRig(io.ComfyNode):
         timing_offset_frames: float = 0.0,
         mix=1.0,
         start_frame: int = 0,
+        target_person: str = "all",
     ) -> io.NodeOutput:
-        seq, st = ERig.run_face_feature_rig(
-            base_pose=base_pose,
-            total_frames=total_frames,
-            symmetry_lock=symmetry_lock,
-            intensity=intensity,
-            response_smooth=response_smooth,
-            timing_offset_frames=timing_offset_frames,
-            mix=mix,
-            start_frame=start_frame,
-            brow_l_lift=brow_l_lift,
-            brow_r_lift=brow_r_lift,
-            brow_furrow=brow_furrow,
-            brow_wave=brow_wave,
-            eye_l_open=eye_l_open,
-            eye_r_open=eye_r_open,
-            eye_squint=eye_squint,
-            gaze_x=gaze_x,
-            gaze_y=gaze_y,
-            mouth_open=mouth_open,
-            mouth_smile=mouth_smile,
-            mouth_pucker=mouth_pucker,
-            mouth_shift_x=mouth_shift_x,
-            lip_sneer=lip_sneer,
-            nose_scrunch=nose_scrunch,
-            ear_wiggle=ear_wiggle,
+        seq, st = G.apply_to_people(
+            base_pose,
+            target_person,
+            lambda p_pose, _pi: ERig.run_face_feature_rig(
+                base_pose=p_pose,
+                total_frames=total_frames,
+                symmetry_lock=symmetry_lock,
+                intensity=intensity,
+                response_smooth=response_smooth,
+                timing_offset_frames=timing_offset_frames,
+                mix=mix,
+                start_frame=start_frame,
+                brow_l_lift=brow_l_lift,
+                brow_r_lift=brow_r_lift,
+                brow_furrow=brow_furrow,
+                brow_wave=brow_wave,
+                eye_l_open=eye_l_open,
+                eye_r_open=eye_r_open,
+                eye_squint=eye_squint,
+                gaze_x=gaze_x,
+                gaze_y=gaze_y,
+                mouth_open=mouth_open,
+                mouth_smile=mouth_smile,
+                mouth_pucker=mouth_pucker,
+                mouth_shift_x=mouth_shift_x,
+                lip_sneer=lip_sneer,
+                nose_scrunch=nose_scrunch,
+                ear_wiggle=ear_wiggle,
+            ),
         )
         info = Wg.info_string(
             "face_rig",
@@ -788,6 +901,13 @@ class SystmsPoseFaceFX(io.ComfyNode):
                     force_input=True,
                     tooltip="Optional FLOAT curve driving cycle phase directly (with playback=driver_phase, a 0..1 beat pulse peaks strong_wink / crossed_eyes_goofy at 1.0).",
                 ),
+                io.Combo.Input(
+                    "target_person",
+                    options=list(G.TARGET_PERSON_OPTIONS),
+                    default="all",
+                    advanced=True,
+                    tooltip="Multi-person target: 'all' applies FX to every person in base_pose; '0'/'1'/... targets only that person (left-to-right).",
+                ),
             ],
             outputs=[
                 io.Custom(Wg.POSE_KEYPOINT).Output(
@@ -830,26 +950,31 @@ class SystmsPoseFaceFX(io.ComfyNode):
         mix=1.0,
         start_frame: int = 0,
         phase_driver=None,
+        target_person: str = "all",
     ) -> io.NodeOutput:
-        seq, phase_out, hint, st = EFX.run_face_motion_fx(
-            base_pose=base_pose,
-            motion=motion,
-            total_frames=total_frames,
-            direction=direction,
-            playback=playback,
-            cycle_frames=cycle_frames,
-            bpm=bpm,
-            beats_per_cycle=beats_per_cycle,
-            fps=fps,
-            phase_offset=phase_offset,
-            wave_cycles=wave_cycles,
-            amplitude=amplitude,
-            secondary=secondary,
-            envelope_f0_lock=envelope_f0_lock,
-            mix=mix,
-            start_frame=start_frame,
-            phase_driver=phase_driver,
-        )
+        def _run_fx(p_pose, _pi):
+            p_seq, p_phase, p_hint, p_st = EFX.run_face_motion_fx(
+                base_pose=p_pose,
+                motion=motion,
+                total_frames=total_frames,
+                direction=direction,
+                playback=playback,
+                cycle_frames=cycle_frames,
+                bpm=bpm,
+                beats_per_cycle=beats_per_cycle,
+                fps=fps,
+                phase_offset=phase_offset,
+                wave_cycles=wave_cycles,
+                amplitude=amplitude,
+                secondary=secondary,
+                envelope_f0_lock=envelope_f0_lock,
+                mix=mix,
+                start_frame=start_frame,
+                phase_driver=phase_driver,
+            )
+            return p_seq, (p_phase, p_hint, p_st)
+
+        seq, (phase_out, hint, st) = G.apply_to_people(base_pose, target_person, _run_fx)
         info = Wg.info_string(
             "face_fx",
             [
@@ -1188,6 +1313,13 @@ class SystmsPoseVoiceLipsync(io.ComfyNode):
                         "optional acoustic forced alignment. Timestamps are clip-relative (0.00s = Frame 0)."
                     ),
                 ),
+                io.Combo.Input(
+                    "target_person",
+                    options=list(G.TARGET_PERSON_OPTIONS),
+                    default="all",
+                    advanced=True,
+                    tooltip="Multi-person target: 'all' lipsyncs every person in base_pose; '0'/'1'/... lipsyncs only that person (left-to-right) and leaves others untouched.",
+                ),
             ],
             outputs=[
                 io.Custom(Wg.POSE_KEYPOINT).Output(
@@ -1244,28 +1376,33 @@ class SystmsPoseVoiceLipsync(io.ComfyNode):
         llm_timing_mode: str = "forced_align",
         llm_align_window_ms: float = 160.0,
         viseme_json: str = "",
+        target_person: str = "all",
     ) -> io.NodeOutput:
-        seq, eng_c, jaw_c, t_out, t_up, script, preview, st = ELip.run_voice_lipsync(
-            base_pose=base_pose,
-            audio=audio,
-            fps=fps,
-            total_frames=total_frames,
-            engine=engine,
-            articulation_style=articulation_style,
-            mouth_exaggeration=mouth_exaggeration,
-            lead_frames=lead_frames,
-            coarticulation=coarticulation,
-            plosive_lock=plosive_lock,
-            step_frames=step_frames,
-            silence_threshold=silence_threshold,
-            audio_offset_sec=audio_offset_sec,
-            envelope_f0_lock=envelope_f0_lock,
-            mix=mix,
-            start_frame=start_frame,
-            viseme_json=viseme_json,
-            llm_timing_mode=llm_timing_mode,
-            llm_align_window_ms=llm_align_window_ms,
-        )
+        def _run_lip(p_pose, _pi):
+            p_seq, p_eng, p_jaw, p_tout, p_tup, p_script, p_prev, p_st = ELip.run_voice_lipsync(
+                base_pose=p_pose,
+                audio=audio,
+                fps=fps,
+                total_frames=total_frames,
+                engine=engine,
+                articulation_style=articulation_style,
+                mouth_exaggeration=mouth_exaggeration,
+                lead_frames=lead_frames,
+                coarticulation=coarticulation,
+                plosive_lock=plosive_lock,
+                step_frames=step_frames,
+                silence_threshold=silence_threshold,
+                audio_offset_sec=audio_offset_sec,
+                envelope_f0_lock=envelope_f0_lock,
+                mix=mix,
+                start_frame=start_frame,
+                viseme_json=viseme_json,
+                llm_timing_mode=llm_timing_mode,
+                llm_align_window_ms=llm_align_window_ms,
+            )
+            return p_seq, (p_eng, p_jaw, p_tout, p_tup, p_script, p_prev, p_st)
+
+        seq, (eng_c, jaw_c, t_out, t_up, script, preview, st) = G.apply_to_people(base_pose, target_person, _run_lip)
         info = Wg.info_string(
             "voice_lipsync",
             [
@@ -1452,6 +1589,13 @@ class SystmsPoseAmbientFace(io.ComfyNode):
                     force_input=True,
                     tooltip="Optional 0..1+ FLOAT curve dynamically scaling overall ambient event probability over time (e.g. ramp tension up or quiet movement during beats).",
                 ),
+                io.Combo.Input(
+                    "target_person",
+                    options=list(G.TARGET_PERSON_OPTIONS),
+                    default="all",
+                    advanced=True,
+                    tooltip="Multi-person target: 'all' animates every person with unique per-person seeds so blinks/saccades stay natural; '0'/'1'/... targets only that person.",
+                ),
             ],
             outputs=[
                 io.Custom(Wg.POSE_KEYPOINT).Output(
@@ -1523,40 +1667,45 @@ class SystmsPoseAmbientFace(io.ComfyNode):
         start_frame: int = 0,
         depth_map=None,
         activity_driver=None,
+        target_person: str = "all",
     ) -> io.NodeOutput:
-        seq, bl_c, gx_c, y_c, p_c, r_c, hint, preview, st = EAmb.run_ambient_face(
-            face_pose=face_pose,
-            preset=preset,
-            total_frames=total_frames,
-            fps=fps,
-            seed=seed,
-            blink_prob=blink_prob,
-            gaze_prob=gaze_prob,
-            brow_prob=brow_prob,
-            lip_prob=lip_prob,
-            head_yaw_prob=head_yaw_prob,
-            head_pitch_prob=head_pitch_prob,
-            head_roll_prob=head_roll_prob,
-            twitch_prob=twitch_prob,
-            breathing=breathing,
-            intensity=intensity,
-            pace=pace,
-            mood_bias=mood_bias,
-            head_max_deg=head_max_deg,
-            eye_head_coupling=eye_head_coupling,
-            asymmetry=asymmetry,
-            respect_existing_mouth=respect_existing_mouth,
-            depth_map=depth_map,
-            depth_strength=depth_strength,
-            invert_depth=invert_depth,
-            reconstruct_hidden_ear=reconstruct_hidden_ear,
-            hide_occluded_ear=hide_occluded_ear,
-            envelope_f0_lock=envelope_f0_lock,
-            mix=mix,
-            start_frame=start_frame,
-            activity_driver=activity_driver,
-            make_preview=True,
-        )
+        def _run_amb(p_pose, p_idx):
+            p_seq, p_bl, p_gx, p_y, p_p, p_r, p_hint, p_prev, p_st = EAmb.run_ambient_face(
+                face_pose=p_pose,
+                preset=preset,
+                total_frames=total_frames,
+                fps=fps,
+                seed=(int(seed) + p_idx * 1009) & 0x7FFFFFFF,
+                blink_prob=blink_prob,
+                gaze_prob=gaze_prob,
+                brow_prob=brow_prob,
+                lip_prob=lip_prob,
+                head_yaw_prob=head_yaw_prob,
+                head_pitch_prob=head_pitch_prob,
+                head_roll_prob=head_roll_prob,
+                twitch_prob=twitch_prob,
+                breathing=breathing,
+                intensity=intensity,
+                pace=pace,
+                mood_bias=mood_bias,
+                head_max_deg=head_max_deg,
+                eye_head_coupling=eye_head_coupling,
+                asymmetry=asymmetry,
+                respect_existing_mouth=respect_existing_mouth,
+                depth_map=depth_map,
+                depth_strength=depth_strength,
+                invert_depth=invert_depth,
+                reconstruct_hidden_ear=reconstruct_hidden_ear,
+                hide_occluded_ear=hide_occluded_ear,
+                envelope_f0_lock=envelope_f0_lock,
+                mix=mix,
+                start_frame=start_frame,
+                activity_driver=activity_driver,
+                make_preview=(p_idx == 0),
+            )
+            return p_seq, (p_bl, p_gx, p_y, p_p, p_r, p_hint, p_prev, p_st)
+
+        seq, (bl_c, gx_c, y_c, p_c, r_c, hint, preview, st) = G.apply_to_people(face_pose, target_person, _run_amb)
         info = Wg.info_string(
             "ambient_face",
             [

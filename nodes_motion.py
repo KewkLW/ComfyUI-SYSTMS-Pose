@@ -9,6 +9,7 @@ from comfy_api.latest import io
 
 from . import engine_camera_motion as ECam
 from . import engine_head_motion as EHead
+from .core import goliath308 as G
 from .core import widgets as Wg
 
 CATEGORY = "SYSTMS-POSE/Motion"
@@ -151,6 +152,13 @@ class SystmsPoseAttachHead(io.ComfyNode):
                     force_input=True,
                     tooltip="Optional 0..1 music/beat FLOAT curve (e.g. beat_pulse or kick_sub from Music Band Drivers) for instant 1-wire 3D musical head rotation.",
                 ),
+                io.Combo.Input(
+                    "target_person",
+                    options=list(G.TARGET_PERSON_OPTIONS),
+                    default="all",
+                    advanced=True,
+                    tooltip="Multi-person target: 'all' grooves/rotates every person in face_pose; '0'/'1'/... targets only that person (left-to-right).",
+                ),
             ],
             outputs=[
                 io.Custom(Wg.POSE_KEYPOINT).Output(display_name="keypoints", tooltip="3D head-motion-driven raw_308 pose sequence."),
@@ -191,35 +199,40 @@ class SystmsPoseAttachHead(io.ComfyNode):
         driving_pose=None,
         depth_map=None,
         groove_driver=None,
+        target_person: str = "all",
     ) -> io.NodeOutput:
-        seq, y_out, p_out, r_out, st = EHead.run_attach_head_motion(
-            face_pose=face_pose,
-            driving_pose=driving_pose,
-            depth_map=depth_map,
-            depth_strength=depth_strength,
-            invert_depth=invert_depth,
-            reconstruct_hidden_ear=reconstruct_hidden_ear,
-            mode=mode,
-            roll_strength=roll_strength,
-            yaw_pitch_strength=yaw_pitch_strength,
-            translation_strength=translation_strength,
-            scale_strength=scale_strength,
-            length_match=length_match,
-            smoothing=smoothing,
-            groove_driver=groove_driver,
-            groove_style=groove_style,
-            groove_yaw_deg=groove_yaw_deg,
-            groove_pitch_deg=groove_pitch_deg,
-            groove_roll_deg=groove_roll_deg,
-            yaw_deg=yaw_deg,
-            pitch_deg=pitch_deg,
-            roll_deg=roll_deg,
-            bob_x=bob_x,
-            bob_y=bob_y,
-            hide_occluded_ear=hide_occluded_ear,
-            mix=mix,
-            start_frame=start_frame,
-        )
+        def _run_head(p_pose, _pi):
+            p_seq, p_y, p_p, p_r, p_st = EHead.run_attach_head_motion(
+                face_pose=p_pose,
+                driving_pose=driving_pose,
+                depth_map=depth_map,
+                depth_strength=depth_strength,
+                invert_depth=invert_depth,
+                reconstruct_hidden_ear=reconstruct_hidden_ear,
+                mode=mode,
+                roll_strength=roll_strength,
+                yaw_pitch_strength=yaw_pitch_strength,
+                translation_strength=translation_strength,
+                scale_strength=scale_strength,
+                length_match=length_match,
+                smoothing=smoothing,
+                groove_driver=groove_driver,
+                groove_style=groove_style,
+                groove_yaw_deg=groove_yaw_deg,
+                groove_pitch_deg=groove_pitch_deg,
+                groove_roll_deg=groove_roll_deg,
+                yaw_deg=yaw_deg,
+                pitch_deg=pitch_deg,
+                roll_deg=roll_deg,
+                bob_x=bob_x,
+                bob_y=bob_y,
+                hide_occluded_ear=hide_occluded_ear,
+                mix=mix,
+                start_frame=start_frame,
+            )
+            return p_seq, (p_y, p_p, p_r, p_st)
+
+        seq, (y_out, p_out, r_out, st) = G.apply_to_people(face_pose, target_person, _run_head)
         info = Wg.info_string(
             "attach_head",
             [
@@ -423,6 +436,13 @@ class SystmsPoseCameraMotion(io.ComfyNode):
                     force_input=True,
                     tooltip="Optional 0..1 FLOAT beat/LFO curve (e.g. beat_pulse or kick_sub from Music Band Drivers, or Curve Shaper) driving bounces, sharp beat zoom steps, punches, or whip cuts.",
                 ),
+                io.Combo.Input(
+                    "target_person",
+                    options=list(G.TARGET_PERSON_OPTIONS),
+                    default="all",
+                    advanced=True,
+                    tooltip="Anchor framing focus: 'all' centers the camera pivot on all people together; '0'/'1'/... pivots/zooms around that person while moving everyone in frame.",
+                ),
             ],
             outputs=[
                 io.Custom(Wg.POSE_KEYPOINT).Output(display_name="keypoints", tooltip="Camera-transformed Sapiens2 raw_308 pose sequence (preserving embedded tongue metadata)."),
@@ -475,6 +495,7 @@ class SystmsPoseCameraMotion(io.ComfyNode):
         mix=1.0,
         start_frame: int = 0,
         driver=None,
+        target_person: str = "all",
     ) -> io.NodeOutput:
         seq, z_c, px_c, py_c, r_c, hint, preview, st = ECam.run_camera_motion(
             pose=pose,
@@ -514,6 +535,7 @@ class SystmsPoseCameraMotion(io.ComfyNode):
             start_frame=start_frame,
             driver=driver,
             make_preview=True,
+            target_person=target_person,
         )
         info = Wg.info_string(
             "camera_motion",

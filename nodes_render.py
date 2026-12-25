@@ -167,6 +167,7 @@ class SystmsPoseDrawSapiens2(io.ComfyNode):
             "draw_sapiens2",
             [
                 ("frames", st["frames"]),
+                ("people", st.get("people", 1)),
                 ("canvas", st["canvas"]),
                 ("region", st["region"]),
                 ("r_px", st["radius_px"]),
@@ -178,4 +179,148 @@ class SystmsPoseDrawSapiens2(io.ComfyNode):
         return io.NodeOutput(pose_img, overlay_img, info)
 
 
-V3_NODES = [SystmsPoseDrawSapiens2]
+class SystmsPoseSelectPerson(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="SystmsPoseSelectPerson",
+            display_name="SYSTMS-POSE · Select Person",
+            category=CATEGORY,
+            description=(
+                "Extracts a single person (0-indexed left-to-right) from a multi-person POSE_KEYPOINT "
+                "sequence so you can run independent rigs, lipsync, or FX branches per character."
+            ),
+            search_aliases=Wg.pose_aliases("select", "person", "split", "multi", "character"),
+            inputs=[
+                io.Custom(Wg.POSE_KEYPOINT).Input(
+                    "keypoints",
+                    tooltip="Multi-person raw_308 POSE_KEYPOINT sequence from Face Expression Bank or any SYSTMS-POSE node.",
+                ),
+                io.Int.Input(
+                    "person_index",
+                    default=0,
+                    min=0,
+                    max=15,
+                    step=1,
+                    tooltip="0-based person index sorted left-to-right (0 = leftmost person, 1 = second from left, etc.).",
+                ),
+                io.Boolean.Input(
+                    "clamp_index",
+                    default=True,
+                    advanced=True,
+                    tooltip="Clamp out-of-range person_index to the last available person instead of returning an empty skeleton.",
+                ),
+            ],
+            outputs=[
+                io.Custom(Wg.POSE_KEYPOINT).Output(
+                    display_name="keypoints",
+                    tooltip="Single-person POSE_KEYPOINT sequence for the selected person.",
+                ),
+                io.Int.Output(
+                    display_name="person_count",
+                    tooltip="Total number of people detected in the input sequence.",
+                ),
+                io.String.Output(
+                    display_name="info",
+                    tooltip="Summary of selected person index, total people, and frame count.",
+                ),
+            ],
+        )
+
+    @classmethod
+    @Wg.node_entry("SYSTMS-POSE · Select Person")
+    def execute(cls, keypoints, person_index: int = 0, clamp_index: bool = True) -> io.NodeOutput:
+        total = G.count_people(keypoints)
+        idx = max(0, min(int(person_index), max(0, total - 1))) if clamp_index else max(0, int(person_index))
+        seq = G.extract_single_person_pose(keypoints, idx)
+        info = Wg.info_string("select_person", [("index", idx), ("of", total), ("frames", len(seq))])
+        return io.NodeOutput(seq, int(total), info)
+
+
+class SystmsPoseMergePeople(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        pose_template = io.Autogrow.TemplatePrefix(
+            input=io.Custom(Wg.POSE_KEYPOINT).Input(
+                "pose",
+                optional=True,
+                tooltip="Single- or multi-person POSE_KEYPOINT sequence to merge into the shared frame.",
+            ),
+            prefix="pose_",
+            min=2,
+            max=16,
+        )
+        return io.Schema(
+            node_id="SystmsPoseMergePeople",
+            display_name="SYSTMS-POSE · Merge People",
+            category=CATEGORY,
+            description=(
+                "Merges 2 to 16 independent POSE_KEYPOINT streams (e.g. separate per-person lipsync, "
+                "head groove, or FX branches) back into one multi-person POSE_KEYPOINT for Camera Motion "
+                "and Draw Sapiens2 Pose."
+            ),
+            search_aliases=Wg.pose_aliases("merge", "combine", "people", "multi", "duo", "group"),
+            inputs=[
+                io.Autogrow.Input(
+                    "poses",
+                    template=pose_template,
+                    tooltip="Connect 2 or more POSE_KEYPOINT streams (sockets grow up to 16). Shorter/static poses automatically hold to match the longest stream.",
+                ),
+                io.Int.Input(
+                    "canvas_width",
+                    default=0,
+                    min=0,
+                    max=8192,
+                    step=8,
+                    advanced=True,
+                    tooltip="Optional output canvas width override (0 = inherit from pose_0).",
+                ),
+                io.Int.Input(
+                    "canvas_height",
+                    default=0,
+                    min=0,
+                    max=8192,
+                    step=8,
+                    advanced=True,
+                    tooltip="Optional output canvas height override (0 = inherit from pose_0).",
+                ),
+            ],
+            outputs=[
+                io.Custom(Wg.POSE_KEYPOINT).Output(
+                    display_name="keypoints",
+                    tooltip="Combined multi-person POSE_KEYPOINT sequence.",
+                ),
+                io.Int.Output(
+                    display_name="person_count",
+                    tooltip="Total number of people in the merged sequence.",
+                ),
+                io.String.Output(
+                    display_name="info",
+                    tooltip="Summary of merged people count, frame count, and canvas size.",
+                ),
+            ],
+        )
+
+    @classmethod
+    @Wg.node_entry("SYSTMS-POSE · Merge People")
+    def execute(cls, poses: dict | None = None, canvas_width: int = 0, canvas_height: int = 0) -> io.NodeOutput:
+        import re
+        items = []
+        if poses:
+            def _k(kv):
+                m = re.search(r"(\d+)$", kv[0])
+                return (int(m.group(1)) if m else 999999, kv[0])
+            items = [v for _, v in sorted(poses.items(), key=_k) if v is not None]
+        seq = G.merge_people_sequences(
+            items,
+            canvas_w=int(canvas_width) if int(canvas_width) > 0 else None,
+            canvas_h=int(canvas_height) if int(canvas_height) > 0 else None,
+        )
+        n_ppl = G.count_people(seq)
+        cw = int(seq[0].get("canvas_width", 0)) if seq else 0
+        ch = int(seq[0].get("canvas_height", 0)) if seq else 0
+        info = Wg.info_string("merge_people", [("people", n_ppl), ("frames", len(seq)), ("canvas", f"{cw}x{ch}")])
+        return io.NodeOutput(seq, int(n_ppl), info)
+
+
+V3_NODES = [SystmsPoseDrawSapiens2, SystmsPoseSelectPerson, SystmsPoseMergePeople]

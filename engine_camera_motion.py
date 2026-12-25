@@ -932,6 +932,7 @@ def run_camera_motion(
     start_frame: int = 0,
     driver: Any = None,
     make_preview: bool = True,
+    target_person: str = "all",
 ) -> tuple[
     list[dict[str, Any]],
     list[float],
@@ -943,13 +944,15 @@ def run_camera_motion(
     dict[str, Any],
 ]:
     """Apply independent virtual camera zoom, pan, Dutch roll, stepped beat zooms, handheld shake,
-    and optional 2.5D dolly perspective onto any Sapiens2 raw_308 pose stream (face or full-body)."""
+    and optional 2.5D dolly perspective onto any Sapiens2 raw_308 pose stream (single or multi-person)."""
     C.check_choice(preset, CAMERA_PRESETS, "preset")
     C.check_choice(motion_mode, MOTION_MODES, "motion_mode")
     C.check_choice(ease, EASE_MODES, "ease")
     C.check_choice(anchor_mode, ANCHOR_MODES, "anchor_mode")
 
-    kps_in, sc_in, cw, ch, fmt = G.parse_pose_keypoints(pose)
+    kps_people, sc_people, cw, ch, fmt = G.parse_all_people(pose)
+    n_people = len(kps_people)
+    kps_in, sc_in = kps_people[0], sc_people[0]
     if fmt != "raw_308":
         raise ValueError(f"Camera Motion requires Sapiens2 raw_308 pose input (got {fmt})")
 
@@ -1014,7 +1017,14 @@ def run_camera_motion(
             seq_out = pose
         else:
             idx_map = np.minimum(np.arange(F_len), kps_in.shape[0] - 1)
-            seq_out = G.build_raw308_sequence(kps_in[idx_map], sc_in[idx_map], cw, ch)
+            if n_people == 1:
+                seq_out = G.build_raw308_sequence(kps_in[idx_map], sc_in[idx_map], cw, ch)
+            else:
+                seq_out = G.build_raw308_multi_sequence(
+                    [kp[idx_map] for kp in kps_people],
+                    [sp[idx_map] for sp in sc_people],
+                    cw, ch,
+                )
             G.preserve_frame_meta(pose, seq_out)
         stats = {
             "frames": F_len, "canvas": f"{cw}x{ch}", "preset": preset, "mode": eff_mode,
@@ -1061,12 +1071,20 @@ def run_camera_motion(
         [pose] if isinstance(pose, dict) else (list(pose) if isinstance(pose, (list, tuple)) else [])
     )
 
-    # Fixed frame-0 framing pivot (except eyes_track which tracks live eyes per frame!)
-    fixed_anchor = _compute_anchor(kps_in[0], sc_in[0], cw, ch, anchor_mode, anchor_x, anchor_y)
+    # Fixed frame-0 framing pivot (average over targeted people when multi-person, or single selected person)
+    anchor_people_ids = G.resolve_target_people(n_people, target_person)
+    def _group_anchor(t_idx: int, mode_str: str) -> np.ndarray:
+        pts_a = [
+            _compute_anchor(kps_people[p][t_idx], sc_people[p][t_idx], cw, ch, mode_str, anchor_x, anchor_y)
+            for p in anchor_people_ids
+        ]
+        return np.mean(np.stack(pts_a, axis=0), axis=0).astype(np.float32)
+
+    fixed_anchor = _group_anchor(0, anchor_mode)
     eyes_ref = fixed_anchor.copy()
 
-    out_k = np.zeros((F_len, G.NUM_KEYPOINTS, 2), dtype=np.float32)
-    out_s = np.zeros((F_len, G.NUM_KEYPOINTS), dtype=np.float32)
+    out_k_people = [np.zeros((F_len, G.NUM_KEYPOINTS, 2), dtype=np.float32) for _ in range(n_people)]
+    out_s_people = [np.zeros((F_len, G.NUM_KEYPOINTS), dtype=np.float32) for _ in range(n_people)]
     out_bcurvs: list[dict[str, Any] | None] = [None] * F_len
 
     zoom_out: list[float] = []
@@ -1078,7 +1096,6 @@ def run_camera_motion(
         g_idx = sf + t
         t_sec = float(g_idx) / fps_f
         src_t = min(kps_in.shape[0] - 1, t)
-        bk, bs = kps_in[src_t], sc_in[src_t]
         src_fr = src_frames[min(src_t, len(src_frames) - 1)] if src_frames else {}
 
         m = float(c_mix[t])
@@ -1130,7 +1147,7 @@ def run_camera_motion(
 
         # Active anchor & tracking shift (eyes_track pins moving subject eyes smoothly onto frame-0 position!)
         if anchor_mode == "eyes_track":
-            live_anchor = _compute_anchor(bk, bs, cw, ch, "eyes_track", anchor_x, anchor_y)
+            live_anchor = _group_anchor(src_t, "eyes_track")
             track_shift = (live_anchor - eyes_ref) * eff_w
             pivot = live_anchor
         else:
@@ -1145,39 +1162,44 @@ def run_camera_motion(
             and float(np.linalg.norm(pan_px)) < 1e-4
         )
         if no_op:
-            out_k[t] = bk
-            out_s[t] = bs
+            for p_idx in range(n_people):
+                out_k_people[p_idx][t] = kps_people[p_idx][src_t]
+                out_s_people[p_idx][t] = sc_people[p_idx][src_t]
             if isinstance(src_fr, dict) and "systms_bone_curves" in src_fr:
                 out_bcurvs[t] = copy.deepcopy(src_fr["systms_bone_curves"])
             continue
 
-        # Optional 2.5D optical dolly perspective (nearer features zoom slightly faster!)
-        per_pt_zoom: np.ndarray | None = None
-        if eff_dolly > 1e-4 and abs(eff_zoom - 1.0) > 1e-4:
-            b3d = src_fr.get("systms_body_3d") if isinstance(src_fr, dict) else None
-            z_norm = _compute_landmark_z_norm(bk, bs, b3d)
-            # Near (z_norm=1) expands extra on zoom-in, far (z_norm=0) expands less
-            persp_mul = 1.0 + eff_dolly * 0.45 * (z_norm - 0.5) * math.log(max(0.15, eff_zoom))
-            per_pt_zoom = np.clip(eff_zoom * persp_mul, 0.10, 8.0).astype(np.float32)
+        # Transform every person in the frame through the exact same virtual camera!
+        b3d = src_fr.get("systms_body_3d") if isinstance(src_fr, dict) else None
+        for p_idx in range(n_people):
+            bk, bs = kps_people[p_idx][src_t], sc_people[p_idx][src_t]
+            per_pt_zoom: np.ndarray | None = None
+            if eff_dolly > 1e-4 and abs(eff_zoom - 1.0) > 1e-4:
+                z_norm = _compute_landmark_z_norm(bk, bs, b3d if p_idx == 0 else None)
+                persp_mul = 1.0 + eff_dolly * 0.45 * (z_norm - 0.5) * math.log(max(0.15, eff_zoom))
+                per_pt_zoom = np.clip(eff_zoom * persp_mul, 0.10, 8.0).astype(np.float32)
 
-        valid_mask = bs > 1e-4
-        tk = bk.copy()
-        if np.any(valid_mask):
-            tk[valid_mask] = _transform_points_2d(
-                bk[valid_mask],
-                pivot=pivot,
-                zoom=eff_zoom,
-                roll_deg=eff_roll,
-                pan_px=pan_px,
-                per_pt_zoom=per_pt_zoom[valid_mask] if per_pt_zoom is not None else None,
-            )
+            valid_mask = bs > 1e-4
+            tk = bk.copy()
+            if np.any(valid_mask):
+                tk[valid_mask] = _transform_points_2d(
+                    bk[valid_mask],
+                    pivot=pivot,
+                    zoom=eff_zoom,
+                    roll_deg=eff_roll,
+                    pan_px=pan_px,
+                    per_pt_zoom=per_pt_zoom[valid_mask] if per_pt_zoom is not None else None,
+                )
+            out_k_people[p_idx][t] = tk
+            out_s_people[p_idx][t] = bs
 
-        out_k[t] = tk
-        out_s[t] = bs
         if isinstance(src_fr, dict) and "systms_bone_curves" in src_fr:
             out_bcurvs[t] = _transform_bone_curves(src_fr, pivot, eff_zoom, eff_roll, pan_px)
 
-    seq = G.build_raw308_sequence(out_k, out_s, cw, ch)
+    if n_people == 1:
+        seq = G.build_raw308_sequence(out_k_people[0], out_s_people[0], cw, ch)
+    else:
+        seq = G.build_raw308_multi_sequence(out_k_people, out_s_people, cw, ch)
     # Forward systms_tongue & systms_body_3d, and attach camera-transformed systms_bone_curves!
     G.preserve_frame_meta(pose, seq, keys=("systms_tongue", "systms_body_3d"))
     for fi, bc in enumerate(out_bcurvs):

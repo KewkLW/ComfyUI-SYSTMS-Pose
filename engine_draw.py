@@ -35,8 +35,8 @@ def _select_draw_indices(draw_region: str) -> list[int]:
     return list(range(G.NUM_KEYPOINTS))
 
 
-def _extract_embedded_tongue(keypoints: Any, F_len: int) -> tuple[np.ndarray, np.ndarray]:
-    """Read optional per-frame 'systms_tongue' metadata attached by SYSTMS-POSE Voice Lipsync."""
+def _extract_embedded_tongue(keypoints: Any, F_len: int, person_idx: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Read optional per-frame (or per-person) 'systms_tongue' metadata attached by Voice Lipsync."""
     t_out = np.zeros((F_len,), dtype=np.float64)
     t_up = np.zeros((F_len,), dtype=np.float64)
     frames = keypoints["frames"] if (isinstance(keypoints, dict) and "frames" in keypoints) else (
@@ -44,8 +44,16 @@ def _extract_embedded_tongue(keypoints: Any, F_len: int) -> tuple[np.ndarray, np
     )
     for fi in range(min(F_len, len(frames))):
         fr = frames[fi]
-        if isinstance(fr, dict) and isinstance(fr.get("systms_tongue"), dict):
+        if not isinstance(fr, dict):
+            continue
+        meta = None
+        ppl = fr.get("people") or []
+        if 0 <= person_idx < len(ppl) and isinstance(ppl[person_idx], dict):
+            if isinstance(ppl[person_idx].get("systms_tongue"), dict):
+                meta = ppl[person_idx]["systms_tongue"]
+        if meta is None and person_idx == 0 and isinstance(fr.get("systms_tongue"), dict):
             meta = fr["systms_tongue"]
+        if isinstance(meta, dict):
             t_out[fi] = float(np.clip(float(meta.get("out", 0.0)), 0.0, 1.0))
             t_up[fi] = float(np.clip(float(meta.get("up", 0.0)), 0.0, 1.0))
     return t_out, t_up
@@ -270,8 +278,9 @@ def render_sapiens2_pose(
     C.check_choice(pupil_mode, G.PUPIL_MODES, "pupil_mode")
     C.check_choice(tongue_hint, TONGUE_HINT_MODES, "tongue_hint")
 
-    kps_seq, sc_seq, cw, ch, fmt = G.parse_pose_keypoints(keypoints)
-    F_len = kps_seq.shape[0]
+    kps_people, sc_people, cw, ch, fmt = G.parse_all_people(keypoints)
+    n_people = len(kps_people)
+    F_len = kps_people[0].shape[0]
     short_edge = min(cw, ch)
     if scale_radius_to_res:
         # Resolution-independent pixel units (calibrated to 1280px short edge)
@@ -280,36 +289,48 @@ def render_sapiens2_pose(
         eff_r = max(1, int(round(float(point_radius))))
     stick_w = max(1, eff_r)
 
-    # Resolve per-frame tongue signals (embedded from Voice Lipsync or explicit curve override)
-    t_out_arr, t_up_arr = _extract_embedded_tongue(keypoints, F_len)
+    # Resolve per-person tongue signals (embedded from Voice Lipsync or explicit curve override)
     sf = max(0, int(start_frame))
-    if tongue_out_curve is not None:
-        t_out_arr = C.resolve(tongue_out_curve, sf, F_len, lo=0.0, hi=1.0, what="tongue_out").values
-    if tongue_up_curve is not None:
-        t_up_arr = C.resolve(tongue_up_curve, sf, F_len, lo=0.0, hi=1.0, what="tongue_up").values
-    if tongue_hint == "crisp_pink" and F_len >= 3:
-        # Gentle +/-1 frame dilation so brief TH/L cues survive 4x temporal VAEs,
-        # strictly gated so tongue never bleeds onto closed / MBP frames.
-        open_gate = np.ones((F_len,), dtype=np.float64)
-        for fi in range(F_len):
-            ko, kx, ky, ks, _ = G.cranial_frame(kps_seq[fi], sc_seq[fi])
-            if ks > 8.0:
-                kuv = G.to_canonical(kps_seq[fi], ko, kx, ky, ks)
-                if float(kuv[207, 1] - kuv[206, 1]) < 0.085:
-                    open_gate[fi] = 0.0
-        t_out_arr = np.maximum(t_out_arr, np.maximum(np.pad(t_out_arr[1:], (0, 1)) * 0.85, np.pad(t_out_arr[:-1], (1, 0)) * 0.85))
-        t_up_arr = np.maximum(t_up_arr, np.maximum(np.pad(t_up_arr[1:], (0, 1)) * 0.85, np.pad(t_up_arr[:-1], (1, 0)) * 0.85))
-        t_out_arr = np.clip((t_out_arr - 0.25) / 0.35, 0.0, 1.0) * open_gate
-        t_up_arr = np.clip((t_up_arr - 0.25) / 0.35, 0.0, 1.0) * open_gate
+    override_out = C.resolve(tongue_out_curve, sf, F_len, lo=0.0, hi=1.0, what="tongue_out").values if tongue_out_curve is not None else None
+    override_up = C.resolve(tongue_up_curve, sf, F_len, lo=0.0, hi=1.0, what="tongue_up").values if tongue_up_curve is not None else None
+
+    t_out_people: list[np.ndarray] = []
+    t_up_people: list[np.ndarray] = []
+    for p_idx in range(n_people):
+        t_out_arr, t_up_arr = _extract_embedded_tongue(keypoints, F_len, person_idx=p_idx)
+        if override_out is not None:
+            t_out_arr = override_out.copy()
+        if override_up is not None:
+            t_up_arr = override_up.copy()
+        if tongue_hint == "crisp_pink" and F_len >= 3:
+            kps_p, sc_p = kps_people[p_idx], sc_people[p_idx]
+            open_gate = np.ones((F_len,), dtype=np.float64)
+            for fi in range(F_len):
+                ko, kx, ky, ks, _ = G.cranial_frame(kps_p[fi], sc_p[fi])
+                if ks > 8.0:
+                    kuv = G.to_canonical(kps_p[fi], ko, kx, ky, ks)
+                    if float(kuv[207, 1] - kuv[206, 1]) < 0.085:
+                        open_gate[fi] = 0.0
+            t_out_arr = np.maximum(t_out_arr, np.maximum(np.pad(t_out_arr[1:], (0, 1)) * 0.85, np.pad(t_out_arr[:-1], (1, 0)) * 0.85))
+            t_up_arr = np.maximum(t_up_arr, np.maximum(np.pad(t_up_arr[1:], (0, 1)) * 0.85, np.pad(t_up_arr[:-1], (1, 0)) * 0.85))
+            t_out_arr = np.clip((t_out_arr - 0.25) / 0.35, 0.0, 1.0) * open_gate
+            t_up_arr = np.clip((t_up_arr - 0.25) / 0.35, 0.0, 1.0) * open_gate
+        t_out_people.append(t_out_arr)
+        t_up_people.append(t_up_arr)
 
     indices = _select_draw_indices(draw_region)
     draw_skel = (draw_region == "face_and_skeleton")
 
-    # Apply pupil_mode cleanly across all frames
-    k_clean = np.empty_like(kps_seq)
-    s_clean = np.empty_like(sc_seq)
-    for t in range(F_len):
-        k_clean[t], s_clean[t] = G.apply_pupil_mode(kps_seq[t], sc_seq[t], mode=pupil_mode)
+    # Apply pupil_mode cleanly across all people and frames
+    k_clean_people: list[np.ndarray] = []
+    s_clean_people: list[np.ndarray] = []
+    for p_idx in range(n_people):
+        k_clean = np.empty_like(kps_people[p_idx])
+        s_clean = np.empty_like(sc_people[p_idx])
+        for t in range(F_len):
+            k_clean[t], s_clean[t] = G.apply_pupil_mode(kps_people[p_idx][t], sc_people[p_idx][t], mode=pupil_mode)
+        k_clean_people.append(k_clean)
+        s_clean_people.append(s_clean)
 
     # Prepare optional background frames when preview_bg is wired
     bg_u8: np.ndarray | None = None
@@ -325,18 +346,20 @@ def render_sapiens2_pose(
 
     for t in range(F_len):
         Wg.check_interrupt()
-        dots_c, n_drawn = _draw_one_frame(
-            np.zeros((ch, cw, 3), dtype=np.uint8),
-            k_clean[t], s_clean[t],
-            indices=indices, radius=eff_r, stick_width=stick_w,
-            score_threshold=float(score_threshold), draw_skeleton=draw_skel,
-            tongue_hint=tongue_hint,
-            tongue_opacity=float(tongue_opacity),
-            tongue_out=float(t_out_arr[t]),
-            tongue_up=float(t_up_arr[t]),
-        )
+        dots_c = np.zeros((ch, cw, 3), dtype=np.uint8)
+        for p_idx in range(n_people):
+            dots_c, n_drawn = _draw_one_frame(
+                dots_c,
+                k_clean_people[p_idx][t], s_clean_people[p_idx][t],
+                indices=indices, radius=eff_r, stick_width=stick_w,
+                score_threshold=float(score_threshold), draw_skeleton=draw_skel,
+                tongue_hint=tongue_hint,
+                tongue_opacity=float(tongue_opacity),
+                tongue_out=float(t_out_people[p_idx][t]),
+                tongue_up=float(t_up_people[p_idx][t]),
+            )
+            total_drawn += n_drawn
         pose_frames[t] = dots_c
-        total_drawn += n_drawn
 
         if overlay_frames is not None and bg_u8 is not None:
             bg_f = bg_u8[min(t, bg_u8.shape[0] - 1)].copy()
@@ -356,6 +379,7 @@ def render_sapiens2_pose(
 
     stats = {
         "frames": F_len,
+        "people": n_people,
         "canvas": f"{cw}x{ch}",
         "region": draw_region,
         "radius_px": eff_r,

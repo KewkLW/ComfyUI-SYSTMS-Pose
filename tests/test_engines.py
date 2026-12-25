@@ -1290,5 +1290,60 @@ Hope this helps!"""
         np.testing.assert_allclose(eng_off, eng_t, atol=2e-3)
 
 
+class TestMultiPerson(unittest.TestCase):
+    def test_multi_person_parse_apply_camera_and_draw(self):
+        # Build a 2-person frame (left person at x=320, right person at x=960 on 1280x720)
+        k_left, s_left = _make_synthetic_face(w=1280, h=720, cx=320.0, cy=320.0, iod=90.0)
+        k_right, s_right = _make_synthetic_face(w=1280, h=720, cx=960.0, cy=320.0, iod=90.0)
+        duo_frame = [G.build_raw308_multi_frame([k_left, k_right], [s_left, s_right], 1280, 720)]
+
+        self.assertEqual(G.count_people(duo_frame), 2)
+        kp_all, sc_all, cw, ch, fmt = G.parse_all_people(duo_frame)
+        self.assertEqual(len(kp_all), 2)
+        self.assertEqual((cw, ch, fmt), (1280, 720, "raw_308"))
+        np.testing.assert_allclose(kp_all[0][0], k_left, atol=1e-3)
+        np.testing.assert_allclose(kp_all[1][0], k_right, atol=1e-3)
+
+        # Target person 0 only with mouth_open=1.0 -> person 0 opens mouth, person 1 stays untouched
+        seq_p0, _ = G.apply_to_people(
+            duo_frame,
+            "0",
+            lambda p, _i: ERig.run_face_feature_rig(p, total_frames=12, mouth_open=1.0),
+        )
+        self.assertEqual(len(seq_p0), 12)
+        self.assertEqual(G.count_people(seq_p0), 2)
+        k_p0, _, _, _, _ = G.parse_all_people(seq_p0)
+        self.assertGreater(float(k_p0[0][6, 207, 1] - k_left[207, 1]), 5.0)
+        np.testing.assert_allclose(k_p0[1][6], k_right, atol=1e-3)
+
+        # Target all people with shared camera motion -> both people scale/move cleanly
+        seq_cam, _, _, _, _, _, _, _ = ECam.run_camera_motion(
+            seq_p0, preset="custom", motion_mode="push_in", total_frames=12,
+            cycle_frames=12.0, zoom_min=1.0, zoom_max=1.25, envelope_f0_lock=False,
+            make_preview=False,
+        )
+        self.assertEqual(G.count_people(seq_cam), 2)
+        k_cam, _, _, _, _ = G.parse_all_people(seq_cam)
+        # Left person moves further left and right person moves further right under zoom-in around center!
+        self.assertLess(float(k_cam[0][-1, 178, 0]), float(k_left[178, 0]) - 20.0)
+        self.assertGreater(float(k_cam[1][-1, 178, 0]), float(k_right[178, 0]) + 20.0)
+
+        # Draw Sapiens2 renders dots on BOTH left and right halves of the canvas!
+        pose_img, _, st_draw = EDraw.render_sapiens2_pose(seq_cam, draw_region="face_only", need_overlay=False)
+        self.assertEqual(st_draw["people"], 2)
+        arr = pose_img[0].numpy()
+        self.assertGreater(int((arr[:, :640].max(axis=-1) > 0).sum()), 200)
+        self.assertGreater(int((arr[:, 640:].max(axis=-1) > 0).sum()), 200)
+
+        # Select & merge round-trip
+        p0_only = G.extract_single_person_pose(seq_cam, 0)
+        p1_only = G.extract_single_person_pose(seq_cam, 1)
+        remerged = G.merge_people_sequences([p0_only, p1_only])
+        self.assertEqual(G.count_people(remerged), 2)
+        k_rm, _, _, _, _ = G.parse_all_people(remerged)
+        np.testing.assert_allclose(k_rm[0], k_cam[0], atol=1e-3)
+        np.testing.assert_allclose(k_rm[1], k_cam[1], atol=1e-3)
+
+
 if __name__ == "__main__":
     unittest.main()
